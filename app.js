@@ -152,6 +152,61 @@ function classify(text, cardMode) {
 }
 const folderName = id => (S.folders.find(f => f.id === id) || { name: 'غير مصنف' }).name;
 
+/* ---------- client folders ---------- */
+const isClientF = f => !!f && !f.builtin && (f.client || f.icon === '👤');
+const clientFolders = () => S.folders.filter(isClientF);
+function clientMatch(text) {
+  const n = ' ' + norm(text) + ' '; const hits = [];
+  for (const f of clientFolders()) {
+    const names = [f.name, ...(f.aliases || [])].map(norm).filter(Boolean); let best = 0;
+    for (const nm of names) {
+      const tk = nm.split(' ').filter(Boolean); if (!tk.length) continue;
+      if (tk.length >= 2 && n.includes(' ' + nm + ' ')) best = Math.max(best, 3);
+      else if (tk.length >= 2 && tk.every(t => n.includes(t))) best = Math.max(best, 2);
+      else if (tk.length === 1 && tk[0].length >= 3 && n.includes(' ' + tk[0] + ' ')) best = Math.max(best, 1);
+    }
+    if (best) hits.push({ fid: f.id, sc: best });
+  }
+  if (!hits.length) return null;
+  hits.sort((a, b) => b.sc - a.sc);
+  const top = hits[0]; const conf = top.sc === 3 && !(hits[1] && hits[1].sc >= 3);
+  return { fid: top.fid, conf };
+}
+function clientTarget(d, type) {
+  const text = (d.ocr || '') + ' ' + (d.title || ''); const m = clientMatch(text);
+  const curF = S.folders.find(x => x.id === d.folder); const inClient = isClientF(curF);
+  if (m && m.conf) return { folder: m.fid, sugg: '' };
+  const base = inClient ? d.folder : (type !== 'f_oth' || !d.folder ? type : d.folder);
+  return { folder: base, sugg: m && m.fid !== base ? m.fid : '' };
+}
+function applyClientTarget(d, type) {
+  d.type = type; const t = clientTarget(d, type); d.sugg = t.sugg;
+  if (t.folder !== d.folder) { d.folder = t.folder; const cf = S.folders.find(x => x.id === t.folder); if (isClientF(cf)) d.client = d.client || cf.name; }
+  d.auto = true; return t.folder;
+}
+function clientSheet(fid) {
+  const f = fid ? S.folders.find(x => x.id === fid) : null;
+  const sh = sheet(`<h2>👤 ${f ? 'أسماء العميل' : 'عميل جديد'}</h2><label>اسم العميل (زي ما بيتكتب في الأوراق)</label><input id="cl1" value="${esc(f ? f.name : '')}"><label>أسماء تانية أو تهجئة مختلفة (اختياري، افصل بينها بفاصلة)</label><textarea id="cl2" rows="3" placeholder="مثال: محمد احمد علي، محمد أحمد">${esc(f ? (f.aliases || []).join('، ') : '')}</textarea><p class="muted">الاسم بالكامل (كلمتين أو أكتر) بيتصنف تلقائي. الاسم من كلمة واحدة بيتقترح عليك بس.</p><button class="btn block" id="cl-ok">حفظ</button><button class="btn sec block" id="cl-x">إلغاء</button>`);
+  const q = i => sh.querySelector(i); q('#cl-x').onclick = () => closeSheet(q('#cl-x'));
+  q('#cl-ok').onclick = async () => {
+    const n = q('#cl1').value.trim(); if (!n) return toast('اكتب اسم العميل');
+    const al = q('#cl2').value.split(/[,،\n]/).map(x => x.trim()).filter(Boolean);
+    let g = f; if (!g) { g = { id: uid('f_'), name: n, icon: '👤', client: true, aliases: al }; S.folders.push(g); } else { g.name = n; g.aliases = al; g.client = true; }
+    await saveRec('f', g); closeSheet(q('#cl-ok'));
+    let c = 0; for (const d of S.docs) { if (d.manual || !d.ocrDone || d.folder === g.id) continue; const m = clientMatch(d.ocr + ' ' + d.title); if (m && m.fid === g.id) { d.sugg = g.id; await saveRec('d', d); c++; } }
+    render(); if (c) { toast('لقيت ' + c + ' ورقة ممكن تخص ' + n); setTimeout(suggSheet, 300); } else toast('تم');
+  };
+}
+const suggDocs = () => S.docs.filter(d => d.sugg && d.sugg !== d.folder && S.folders.find(f => f.id === d.sugg));
+function suggSheet() {
+  const ds = suggDocs();
+  const sh = sheet(`<h2>💡 أوراق مقترحة لعملاء</h2>${ds.length ? '' : '<p class="muted">مفيش اقتراحات.</p>'}<div id="sg">${ds.map(d => `<div class="card" style="margin:6px 0;display:flex;gap:8px;align-items:center"><img src="${d.thumb}" style="width:56px;height:56px;object-fit:cover;border-radius:8px"><div style="flex:1;font-size:13px"><b>${esc(d.title)}</b><br>مقترح: 👤 ${esc(folderName(d.sugg))}</div><button class="btn" data-id="${d.id}" data-y="1">✅</button><button class="btn sec" data-id="${d.id}" data-y="0">✖</button></div>`).join('')}</div>${ds.length ? '<button class="btn block" id="sg-all">✅ انقل الكل لعملائها</button>' : ''}<button class="btn sec block" id="sg-x">إغلاق</button>`);
+  const q = i => sh.querySelector(i); q('#sg-x').onclick = () => { closeSheet(q('#sg-x')); render(); };
+  const mv = async (d, y) => { if (y) { const cf = S.folders.find(f => f.id === d.sugg); d.folder = d.sugg; d.client = d.client || (cf ? cf.name : ''); d.auto = false; d.manual = true; } d.sugg = ''; await saveRec('d', d); };
+  sh.querySelectorAll('[data-y]').forEach(b => b.onclick = async () => { const d = S.docs.find(x => x.id === b.dataset.id); if (!d) return; await mv(d, b.dataset.y === '1'); b.closest('.card').remove(); });
+  const all = q('#sg-all'); if (all) all.onclick = async () => { for (const d of suggDocs()) await mv(d, true); closeSheet(all); render(); toast('تم النقل'); };
+}
+
 /* ---------- image helpers ---------- */
 const loadImg = blob => new Promise((res, rej) => { const u = URL.createObjectURL(blob); const i = new Image(); i.onload = () => { res(i); URL.revokeObjectURL(u); }; i.onerror = rej; i.src = u; });
 function dHash(src, w, h) {
@@ -234,7 +289,7 @@ async function kickOCR() {
     let text = '';
     for (const p of d.pages) { const b = await getBlob(p.bid); if (b) text += '\n' + await ocrBuf(b); }
     d.ocr = text.trim(); d.ocrDone = true;
-    if (!d.manual) { const f = classify(d.ocr + ' ' + (d.title || ''), d.card); if (f !== d.folder) { d.folder = f; d.auto = true; } else d.auto = true; }
+    if (!d.manual) { const f = classify(d.ocr + ' ' + (d.title || ''), d.card); applyClientTarget(d, f); }
     await saveRec('d', d);
   } catch (e) { console.warn('ocr', e); d.ocrFail = (d.ocrFail || 0) + 1; if (d.ocrFail >= 1) { try { await saveRec('d', d); } catch (_) { } } toast('تعذر قراءة النص (محتاج نت أول مرة لتحميل ملفات القراءة)'); OCR.worker = null; }
   OCR.busy = false; ocrStatus(); if (view.n === 'home' || view.n === 'folder') render(); if (d.ocrDone) setTimeout(kickOCR, 200); else if (S.docs.some(x => !x.ocrDone && !x.ocrFail)) setTimeout(kickOCR, 500);
@@ -370,7 +425,7 @@ function resortSheet() {
         try {
           if (!d.ocrDone || !d.ocr) { let t = ''; for (const p of d.pages) { const b = await getBlob(p.bid); if (b) t += '\n' + await ocrBuf(b); } d.ocr = t.trim(); d.ocrDone = true; d.ocrFail = 0; ocrN++; await saveRec('d', d); }
           const f = classify(d.ocr + ' ' + (d.title || ''), d.card);
-          if (f !== 'f_oth' && f !== d.folder) { moves.push({ id: d.id, from: d.folder, fm: !!d.manual, fa: !!d.auto, to: f }); d.folder = f; d.auto = true; d.manual = false; await saveRec('d', d); }
+          const prevF = d.folder, pm = !!d.manual, pa = !!d.auto; d.manual = false; const nf = applyClientTarget(d, f); if (nf !== prevF) { moves.push({ id: d.id, from: prevF, fm: pm, fa: pa, to: nf }); } else { d.manual = pm; d.auto = pa; } await saveRec('d', d);
         } catch (e) { console.warn('resort', e); fail++; OCR.worker = null; }
         await new Promise(r => setTimeout(r, 20));
       }
@@ -392,7 +447,7 @@ function movePicker(ids, after) {
   sh.querySelectorAll('[data-fid]').forEach(b => b.onclick = () => go(b.dataset.fid));
   sh.querySelector('#mv-new').onclick = async () => { const n = prompt('اسم المجلد الجديد (مثلاً اسم العميل)'); if (!n || !n.trim()) return; const f = { id: uid('f_'), name: n.trim(), icon: '👤' }; S.folders.push(f); await saveRec('f', f); go(f.id); };
 }
-const selCard = d => `<button class="card doc" data-a="seltog" data-id="${d.id}" style="${view.sel.has(d.id) ? 'outline:3px solid #0f3d3e;background:#dff0ec' : ''}"><img src="${d.thumb}" alt=""><div>${view.sel.has(d.id) ? '✅' : '⬜'} ${esc(d.title)}<small>${esc(d.client || folderName(d.folder))}</small></div></button>`;
+const selCard = d => `<button class="card doc" data-a="seltog" data-id="${d.id}" style="${view.sel.has(d.id) ? 'outline:3px solid #0f3d3e;background:#dff0ec' : ''}"><img src="${d.thumb}" alt=""><div>${view.sel.has(d.id) ? '✅' : '⬜'} ${esc(d.title)}<small>${isClientF(S.folders.find(x => x.id === d.folder)) && d.type && d.type !== 'f_oth' ? '🏷️ ' + esc(folderName(d.type)) : esc(d.client || folderName(d.folder))}</small></div></button>`;
 
 /* ---------- duplicate finder (never deletes without asking) ---------- */
 async function docSha(d) {
@@ -459,17 +514,17 @@ function vHome(m) {
   const cnt = id => S.docs.filter(d => d.folder === id).length;
   const order = [...S.folders.filter(f => f.builtin), ...S.folders.filter(f => !f.builtin)];
   m.innerHTML = `<div id="bb"></div>${upcomingBanner()}<div class="grid">${order.map(f => `<button class="card fold" data-a="folder" data-id="${f.id}"><span style="font-size:26px">${f.icon || '👤'}</span><b>${esc(f.name)}</b><small>${cnt(f.id)} ورقة</small></button>`).join('')}
-  <button class="card fold" data-a="newfolder" style="background:#e1ecea"><span style="font-size:26px">➕</span><b>مجلد جديد</b><small>باسم عميل أو نوع</small></button></div>
+  <button class="card fold" data-a="newfolder" style="background:#e1ecea"><span style="font-size:26px">➕</span><b>مجلد جديد</b><small>اسم عميل + أسماء بديلة</small></button></div>${suggDocs().length ? `<button class="btn block" data-a="sugg" style="background:#b45309">💡 ${suggDocs().length} ورقة مقترحة لعملاء، راجعها</button>` : ''}
   <button class="btn sec block" data-a="bulk">🖼️ استيراد صور من المعرض (اختار كذا صورة)</button><button class="btn sec block" data-a="resort">🔄 إعادة ترتيب الأوراق المحفوظة</button><h3>آخر الأوراق</h3>${S.docs.length ? `<div class="grid">${S.docs.slice(0, 8).map(docCard).join('')}</div>` : '<p class="muted">لسه مفيش أوراق. اضغط 📷 لتصوير أول ورقة.</p>'}`;
   backupBanner();
 }
-const docCard = d => `<button class="card doc" data-a="doc" data-id="${d.id}"><img src="${d.thumb}" alt=""><div>${esc(d.title)}${d.auto ? ' <span class="badge">تلقائي</span>' : ''}<small>${esc(d.client || folderName(d.folder))}${d.caseNo ? ' • ' + esc(d.caseNo) : ''}</small></div></button>`;
+const docCard = d => `<button class="card doc" data-a="doc" data-id="${d.id}"><img src="${d.thumb}" alt=""><div>${esc(d.title)}${d.auto ? ' <span class="badge">تلقائي</span>' : ''}<small>${isClientF(S.folders.find(x => x.id === d.folder)) && d.type && d.type !== 'f_oth' ? '🏷️ ' + esc(folderName(d.type)) : esc(d.client || folderName(d.folder))}${d.caseNo ? ' • ' + esc(d.caseNo) : ''}</small></div></button>`;
 function vFolder(m) {
   const f = S.folders.find(x => x.id === view.id); if (!f) { view = { n: 'home' }; return render(); }
   const ds = S.docs.filter(d => d.folder === f.id);
   m.innerHTML = `<div class="row"><button class="btn sec" data-a="nav" data-v="home">← رجوع</button><h3 style="margin:0;flex:1">${esc(f.name)}</h3><button class="btn" data-a="bulk" data-id="${f.id}" aria-label="إضافة صور من المعرض">➕ صور</button>${ds.length && !view.sel ? `<button class="btn sec" data-a="selstart" data-id="${f.id}">☑️ تحديد</button>` : ''}${ds.length ? `<button class="btn sec" data-a="expfolder" data-id="${f.id}" aria-label="تصدير">📤</button>` : ''}${f.builtin ? '' : `<button class="btn sec" data-a="renfolder" data-id="${f.id}">✏️</button>`}</div>
   ${view.sel ? `<div class="muted" style="margin:6px 0">اضغط على الأوراق لتحديدها (${view.sel.size} محددة)</div>` : ''}${ds.length ? `<div class="grid">${ds.map(view.sel ? selCard : docCard).join('')}</div>` : '<p class="muted">المجلد فاضي.</p>'}${view.sel ? `<div style="height:70px"></div><div style="position:fixed;left:0;right:0;bottom:62px;background:#fff;padding:8px;display:flex;gap:6px;z-index:9;box-shadow:0 -2px 8px #0003"><button class="btn" data-a="selmove" style="flex:2">📂 نقل (${view.sel.size})</button><button class="btn sec" data-a="selall">الكل</button><button class="btn sec" data-a="selcancel">إلغاء</button></div>` : ''}
-  ${f.builtin ? '' : `<button class="btn red block" data-a="delfolder" data-id="${f.id}">حذف المجلد (الأوراق بترجع "غير مصنف")</button>`}`;
+  ${isClientF(f) ? `<button class="btn sec block" data-a="clientedit" data-id="${f.id}">✏️ تعديل الاسم والأسماء البديلة</button>` : ''}${f.builtin ? '' : `<button class="btn red block" data-a="delfolder" data-id="${f.id}">حذف المجلد (الأوراق بترجع "غير مصنف")</button>`}`;
 }
 
 /* search */
@@ -708,7 +763,7 @@ const A = {
   folder: d => { view = { n: 'folder', id: d.id }; render(); },
   bulk: pickBulk, dups: dupSheet, selstart: d => { view.sel = new Set(); render(); }, seltog: d => { view.sel.has(d.id) ? view.sel.delete(d.id) : view.sel.add(d.id); const y = window.scrollY; render(); window.scrollTo(0, y); }, selall: () => { S.docs.filter(x => x.folder === view.id).forEach(x => view.sel.add(x.id)); render(); }, selcancel: () => { view.sel = null; render(); }, selmove: () => movePicker([...view.sel], () => { view.sel = null; }), resort: resortSheet, expfolder: d => { const f = S.folders.find(x => x.id === d.id); exportSheet(S.docs.filter(x => x.folder === d.id), 'تصدير: ' + (f ? f.name : '')); }, expall: () => exportSheet(S.docs.slice(), 'تصدير أوراق'),
   cam: async () => { const r = await openCamera('doc'); if (r) saveShots(r); },
-  newfolder: async () => { const n = prompt('اسم المجلد (مثلاً اسم العميل)'); if (!n || !n.trim()) return; const f = { id: uid('f_'), name: n.trim(), icon: '👤' }; S.folders.push(f); await saveRec('f', f); render(); },
+  newfolder: () => clientSheet(), clientedit: d => clientSheet(d.id), sugg: suggSheet,
   renfolder: async d => { const f = S.folders.find(x => x.id === d.id); const n = prompt('الاسم الجديد', f.name); if (!n || !n.trim()) return; f.name = n.trim(); await saveRec('f', f); render(); },
   delfolder: async d => { if (!confirm('تحذف المجلد؟ الأوراق هترجع لـ "غير مصنف"')) return; for (const x of S.docs.filter(x => x.folder === d.id)) { x.folder = 'f_oth'; await saveRec('d', x); } S.folders = S.folders.filter(f => f.id !== d.id); await delRec(d.id); view = { n: 'home' }; render(); },
   doc: d => openDoc(d.id), close: (d, el) => closeSheet(el),
