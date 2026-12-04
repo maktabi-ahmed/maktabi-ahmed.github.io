@@ -268,6 +268,257 @@ function openCamera(mode) {
   });
 }
 
+/* ---------- document scan (edge crop + lighting enhance) ---------- */
+function scanGray(img, mw) {
+  const sc = Math.min(1, mw / Math.max(img.width, img.height));
+  const w = Math.max(8, Math.round(img.width * sc)), h = Math.max(8, Math.round(img.height * sc));
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  c.getContext('2d').drawImage(img, 0, 0, w, h);
+  const d = c.getContext('2d').getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) g[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11;
+  return { g, w, h };
+}
+function boxBlur(g, w, h, r) {
+  const t = new Float32Array(w * h), o = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w; let s = 0;
+    for (let x = -r; x <= r; x++) s += g[row + Math.min(w - 1, Math.max(0, x))];
+    for (let x = 0; x < w; x++) { t[row + x] = s / (2 * r + 1); s += g[row + Math.min(w - 1, x + r + 1)] - g[row + Math.max(0, x - r)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let y = -r; y <= r; y++) s += t[Math.min(h - 1, Math.max(0, y)) * w + x];
+    for (let y = 0; y < h; y++) { o[y * w + x] = s / (2 * r + 1); s += t[Math.min(h - 1, y + r + 1) * w + x] - t[Math.max(0, y - r) * w + x]; }
+  }
+  return o;
+}
+function otsu(g) {
+  const hist = new Array(256).fill(0);
+  for (let i = 0; i < g.length; i++) hist[Math.max(0, Math.min(255, g[i] | 0))]++;
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sB = 0, wB = 0, best = 0, thr = 127; const tot = g.length;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue; const wF = tot - wB; if (!wF) break;
+    sB += i * hist[i]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > best) { best = v; thr = i; }
+  }
+  return thr;
+}
+function quadOK(p) {
+  let s = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = p[i], b = p[(i + 1) % 4], c = p[(i + 2) % 4];
+    const cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    if (Math.abs(cr) < 1e-6) return false;
+    const sg = cr > 0 ? 1 : -1;
+    if (s && sg !== s) return false; s = sg;
+  }
+  return true;
+}
+function scanDetect(img) {
+  const r = scanGray(img, 420), w = r.w, h = r.h;
+  const b = boxBlur(r.g, w, h, 3);
+  const t = otsu(b);
+  const mask = new Uint8Array(w * h); let cnt = 0;
+  for (let i = 0; i < w * h; i++) if (b[i] > t) { mask[i] = 1; cnt++; }
+  const ratio = cnt / (w * h);
+  if (ratio < 0.12 || ratio > 0.96) return null;
+  const lab = new Int32Array(w * h).fill(-1), stack = [];
+  let bestSz = 0, bestId = -1, id = 0;
+  for (let s = 0; s < w * h; s++) {
+    if (!mask[s] || lab[s] >= 0) continue;
+    let sz = 0; stack.length = 0; stack.push(s); lab[s] = id;
+    while (stack.length) {
+      const p = stack.pop(); sz++; const x = p % w, y = (p / w) | 0;
+      if (x > 0 && mask[p - 1] && lab[p - 1] < 0) { lab[p - 1] = id; stack.push(p - 1); }
+      if (x < w - 1 && mask[p + 1] && lab[p + 1] < 0) { lab[p + 1] = id; stack.push(p + 1); }
+      if (y > 0 && mask[p - w] && lab[p - w] < 0) { lab[p - w] = id; stack.push(p - w); }
+      if (y < h - 1 && mask[p + w] && lab[p + w] < 0) { lab[p + w] = id; stack.push(p + w); }
+    }
+    if (sz > bestSz) { bestSz = sz; bestId = id; } id++;
+  }
+  if (bestSz / (w * h) < 0.12) return null;
+  let tl, tr, br, bl, s1 = 1e18, s2 = -1e18, d1 = 1e18, d2 = -1e18;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (lab[y * w + x] !== bestId) continue;
+    const a = x + y, dd = x - y;
+    if (a < s1) { s1 = a; tl = [x, y]; } if (a > s2) { s2 = a; br = [x, y]; }
+    if (dd < d1) { d1 = dd; bl = [x, y]; } if (dd > d2) { d2 = dd; tr = [x, y]; }
+  }
+  const diag = Math.hypot(w, h), pts = [tl, tr, br, bl];
+  for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++)
+    if (Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) < diag * 0.04) return null;
+  if (!quadOK(pts)) return null;
+  const k = img.width / w;
+  return pts.map(p => [p[0] * k, p[1] * k]);
+}
+function homography(dst, src) {
+  const A = [], B = [];
+  for (let i = 0; i < 4; i++) {
+    const u = dst[i][0], v = dst[i][1], x = src[i][0], y = src[i][1];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]); B.push(x);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y]); B.push(y);
+  }
+  const n = 8;
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r2 = c + 1; r2 < n; r2++) if (Math.abs(A[r2][c]) > Math.abs(A[p][c])) p = r2;
+    const ta = A[c]; A[c] = A[p]; A[p] = ta; const tb = B[c]; B[c] = B[p]; B[p] = tb;
+    if (!A[c][c]) return null;
+    for (let r2 = 0; r2 < n; r2++) {
+      if (r2 === c) continue;
+      const f = A[r2][c] / A[c][c];
+      for (let k = c; k < n; k++) A[r2][k] -= f * A[c][k];
+      B[r2] -= f * B[c];
+    }
+  }
+  return B.map((b2, i) => b2 / A[i][i]);
+}
+function scanWarp(img, quad, maxDim) {
+  const tl = quad[0], tr = quad[1], br = quad[2], bl = quad[3];
+  const wTop = Math.hypot(tr[0] - tl[0], tr[1] - tl[1]), wBot = Math.hypot(br[0] - bl[0], br[1] - bl[1]);
+  const hL = Math.hypot(bl[0] - tl[0], bl[1] - tl[1]), hR = Math.hypot(br[0] - tr[0], br[1] - tr[1]);
+  let W = Math.round(Math.max(wTop, wBot)), H = Math.round(Math.max(hL, hR));
+  if (W < 200 || H < 200) return null;
+  const sc = Math.min(1, maxDim / Math.max(W, H)); W = Math.round(W * sc); H = Math.round(H * sc);
+  const H8 = homography([[0, 0], [W, 0], [W, H], [0, H]], [tl, tr, br, bl]);
+  if (!H8) return null;
+  const scv = document.createElement('canvas'); scv.width = img.width; scv.height = img.height;
+  const sx = scv.getContext('2d', { willReadFrequently: true }); sx.drawImage(img, 0, 0);
+  const sd = sx.getImageData(0, 0, img.width, img.height).data, iw = img.width, ih = img.height;
+  const oc = document.createElement('canvas'); oc.width = W; oc.height = H;
+  const ox = oc.getContext('2d'); const od = ox.createImageData(W, H), o = od.data;
+  const a = H8[0], b = H8[1], c = H8[2], d = H8[3], e = H8[4], f = H8[5], g2 = H8[6], h2 = H8[7];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const den = g2 * x + h2 * y + 1; if (!den) continue;
+    const fx = (a * x + b * y + c) / den, fy = (d * x + e * y + f) / den;
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), dx = fx - x0, dy = fy - y0;
+    const xa = Math.min(iw - 1, Math.max(0, x0)), xb = Math.min(iw - 1, Math.max(0, x0 + 1));
+    const ya = Math.min(ih - 1, Math.max(0, y0)), yb = Math.min(ih - 1, Math.max(0, y0 + 1));
+    const o4 = (y * W + x) * 4;
+    for (let ch = 0; ch < 3; ch++) {
+      const i00 = (ya * iw + xa) * 4 + ch, i10 = (ya * iw + xb) * 4 + ch, i01 = (yb * iw + xa) * 4 + ch, i11 = (yb * iw + xb) * 4 + ch;
+      o[o4 + ch] = sd[i00] * (1 - dx) * (1 - dy) + sd[i10] * dx * (1 - dy) + sd[i01] * (1 - dx) * dy + sd[i11] * dx * dy;
+    }
+    o[o4 + 3] = 255;
+  }
+  ox.putImageData(od, 0, 0);
+  return oc;
+}
+function illuMap(cnv) {
+  const w = cnv.width, h = cnv.height;
+  const gw = Math.max(4, Math.round(w / 14)), gh = Math.max(4, Math.round(h / 14));
+  const t = document.createElement('canvas'); t.width = gw; t.height = gh;
+  const x = t.getContext('2d');
+  try { x.filter = 'grayscale(1) blur(2px)'; } catch (e) { }
+  x.drawImage(cnv, 0, 0, gw, gh);
+  const d = x.getImageData(0, 0, gw, gh).data, m = new Float32Array(gw * gh);
+  for (let i = 0; i < gw * gh; i++) m[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11;
+  return { m, gw, gh };
+}
+function mapAt(M, fx, fy) {
+  const gx = Math.max(0, Math.min(M.gw - 1, fx * (M.gw - 1))), gy = Math.max(0, Math.min(M.gh - 1, fy * (M.gh - 1)));
+  const x0 = Math.floor(gx), y0 = Math.floor(gy), dx = gx - x0, dy = gy - y0;
+  const x1 = Math.min(M.gw - 1, x0 + 1), y1 = Math.min(M.gh - 1, y0 + 1), m = M.m;
+  return m[y0 * M.gw + x0] * (1 - dx) * (1 - dy) + m[y0 * M.gw + x1] * dx * (1 - dy) + m[y1 * M.gw + x0] * (1 - dx) * dy + m[y1 * M.gw + x1] * dx * dy;
+}
+function scanEnhance(cnv, mode) {
+  const w = cnv.width, h = cnv.height, x = cnv.getContext('2d');
+  const id = x.getImageData(0, 0, w, h), d = id.data, n = w * h;
+  const M = illuMap(cnv);
+  const g = new Float32Array(n);
+  for (let i = 0; i < n; i++) g[i] = d[i * 4] * .3 + d[i * 4 + 1] * .59 + d[i * 4 + 2] * .11;
+  const TARGET = 205;
+  if (mode === 'bw') {
+    const gn = new Float32Array(n);
+    for (let i = 0; i < n; i++) { const px = i % w, py = (i / w) | 0; gn[i] = g[i] * TARGET / Math.max(24, mapAt(M, px / Math.max(1, w - 1), py / Math.max(1, h - 1))); }
+    const t = Math.max(110, Math.min(190, otsu(gn)));
+    for (let i = 0; i < n; i++) { const v = gn[i] > t ? 255 : 0, o = i * 4; d[o] = d[o + 1] = d[o + 2] = v; }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const px = i % w, py = (i / w) | 0;
+      const f = TARGET / Math.max(24, mapAt(M, px / Math.max(1, w - 1), py / Math.max(1, h - 1))), o = i * 4;
+      d[o] = Math.min(255, d[o] * f); d[o + 1] = Math.min(255, d[o + 1] * f); d[o + 2] = Math.min(255, d[o + 2] * f);
+    }
+    const hist = new Array(256).fill(0);
+    for (let i = 0; i < n; i++) { const o = i * 4; hist[Math.max(0, Math.min(255, (d[o] * .3 + d[o + 1] * .59 + d[o + 2] * .11) | 0))]++; }
+    let lo = 0, hi = 255, acc = 0;
+    for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= n * .02) { lo = i; break; } }
+    acc = 0;
+    for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc >= n * .02) { hi = i; break; } }
+    if (hi > lo + 20) { const k = 255 / (hi - lo); for (let i = 0; i < n; i++) { const o = i * 4; for (let ch = 0; ch < 3; ch++) d[o + ch] = Math.max(0, Math.min(255, (d[o + ch] - lo) * k)); } }
+  }
+  x.putImageData(id, 0, 0);
+  return cnv;
+}
+async function scanShot(shot, mode) {
+  const img = await loadImg(new Blob([shot.buf], { type: 'image/jpeg' }));
+  let c, cropped = null;
+  if (mode === 'orig') {
+    c = document.createElement('canvas'); c.width = img.width; c.height = img.height;
+    c.getContext('2d').drawImage(img, 0, 0);
+  } else {
+    cropped = false;
+    let qd = null;
+    try { qd = scanDetect(img); } catch (e) { console.warn('scanDetect', e); }
+    if (qd) {
+      let area = 0; for (let i = 0; i < 4; i++) { const a2 = qd[i], b2 = qd[(i + 1) % 4]; area += a2[0] * b2[1] - b2[0] * a2[1]; }
+      if (Math.abs(area) / 2 < img.width * img.height * 0.93) { const w2 = scanWarp(img, qd, 1800); if (w2) { c = w2; cropped = true; } }
+    }
+    if (!cropped) { c = document.createElement('canvas'); c.width = img.width; c.height = img.height; c.getContext('2d').drawImage(img, 0, 0); }
+    scanEnhance(c, mode === 'bw' ? 'bw' : 'color');
+  }
+  const blob = await toBlob(c, .85);
+  const th = document.createElement('canvas'); const ts = 260 / Math.max(c.width, c.height);
+  th.width = Math.max(1, Math.round(c.width * ts)); th.height = Math.max(1, Math.round(c.height * ts));
+  th.getContext('2d').drawImage(c, 0, 0, th.width, th.height);
+  return { buf: await blob.arrayBuffer(), w: c.width, h: c.height, hash: dHash(c, c.width, c.height), thumb: th.toDataURL('image/jpeg', .6), cropped };
+}
+function scanSheet(res) {
+  const n = res.shots.length;
+  const st = res.shots.map(s => ({ shot: s, mode: res.card ? 'orig' : 'color', proc: {}, url: URL.createObjectURL(new Blob([s.buf], { type: 'image/jpeg' })) }));
+  let cur = 0, busy = false;
+  const sh = sheet(`<h2>📄 تحسين المسح</h2>
+  <div style="text-align:center;background:#334155;border-radius:10px;padding:6px"><img id="sp" style="max-height:44vh;max-width:100%;border-radius:8px" alt=""></div>
+  ${n > 1 ? '<div class="row" style="justify-content:center;margin-top:6px"><button class="btn sec" id="pv">‹ السابقة</button><span id="pg" class="muted" style="align-self:center"></span><button class="btn sec" id="nx">التالية ›</button></div>' : ''}
+  <div class="row" id="mm" style="justify-content:center;gap:6px;margin-top:8px;flex-wrap:wrap">
+    <button class="btn sec" data-m="orig">الأصلية</button><button class="btn sec" data-m="color">✨ قص وتحسين</button><button class="btn sec" data-m="bw">⬛ أبيض وأسود</button>
+  </div>
+  <p id="ss" class="muted" style="text-align:center;min-height:20px"></p>
+  <button class="btn block" id="ok">✔ احفظ وكمّل</button>
+  <button class="btn sec block" id="cc">إلغاء</button>`, 'full');
+  const q = s => sh.querySelector(s), img = q('#sp');
+  const cleanup = () => { st.forEach(s => { URL.revokeObjectURL(s.url); Object.values(s.proc).forEach(p => { if (p.url) URL.revokeObjectURL(p.url); }); }); };
+  const show = async () => {
+    const s = st[cur];
+    q('#mm').querySelectorAll('button').forEach(b => { const on = b.dataset.m === s.mode; b.style.outline = on ? '3px solid #0f3d3e' : 'none'; b.style.background = on ? '#dcebe8' : ''; });
+    if (q('#pg')) q('#pg').textContent = (cur + 1) + ' / ' + n;
+    let item = s.proc[s.mode];
+    if (!item) {
+      if (s.mode === 'orig') { item = s.proc.orig = { shot: s.shot, url: s.url, cropped: null }; }
+      else {
+        if (busy) return; busy = true;
+        q('#ss').textContent = 'جاري التحسين…';
+        try { const r2 = await scanShot(s.shot, s.mode); item = s.proc[s.mode] = { shot: r2, url: URL.createObjectURL(new Blob([r2.buf], { type: 'image/jpeg' })), cropped: r2.cropped }; }
+        catch (e) { console.warn('scan', e); q('#ss').textContent = '⚠️ التحسين ما اشتغلش، الصورة الأصلية زي ما هي'; s.mode = 'orig'; busy = false; show(); return; }
+        busy = false;
+      }
+    }
+    img.src = item.url;
+    q('#ss').textContent = s.mode === 'orig' ? 'الصورة زي ما اتصورت' : (item.cropped === false ? 'مش واضحة حواف الورقة، فظبطت الإضاءة بس' : '✂️ اتقصت الحواف واتظبطت الإضاءة');
+  };
+  q('#mm').onclick = e => { const m = e.target.dataset && e.target.dataset.m; if (!m) return; st[cur].mode = m; show(); };
+  if (q('#pv')) q('#pv').onclick = () => { cur = (cur - 1 + n) % n; show(); };
+  if (q('#nx')) q('#nx').onclick = () => { cur = (cur + 1) % n; show(); };
+  q('#cc').onclick = () => { cleanup(); closeSheet(q('#cc')); };
+  q('#ok').onclick = () => {
+    const shots = st.map(s => (s.proc[s.mode] ? s.proc[s.mode].shot : s.shot));
+    cleanup(); closeSheet(q('#ok'));
+    saveShots({ shots, card: res.card });
+  };
+  show();
+}
+
 /* ---------- OCR ---------- */
 const OCR = { worker: null, q: [], busy: false, loading: false };
 /* wake lock + paused banner: web apps cannot read in the background, so keep the screen on while work is pending and say so */
@@ -788,7 +1039,7 @@ const A = {
   nav: d => { view = { n: d.v }; render(); window.scrollTo(0, 0); },
   folder: d => { view = { n: 'folder', id: d.id }; render(); },
   bulk: pickBulk, dups: dupSheet, selstart: d => { view.sel = new Set(); render(); }, seltog: d => { view.sel.has(d.id) ? view.sel.delete(d.id) : view.sel.add(d.id); const y = window.scrollY; render(); window.scrollTo(0, y); }, selall: () => { (view.n === 'all' ? S.docs.filter(x => x.folder !== 'f_trash' && (!view.flt || x.folder === view.flt)).slice(0, view.lim || 120) : S.docs.filter(x => x.folder === view.id)).forEach(x => view.sel.add(x.id)); render(); }, allview: d => { view = { n: 'all', flt: d.flt || '', sel: view.sel || null, lim: 120 }; render(); }, allmore: () => { view.lim = (view.lim || 120) + 120; render(); }, selcancel: () => { view.sel = null; render(); }, selmove: () => movePicker([...view.sel], () => { view.sel = null; }), resort: resortSheet, expfolder: d => { const f = S.folders.find(x => x.id === d.id); exportSheet(S.docs.filter(x => x.folder === d.id), 'تصدير: ' + (f ? f.name : '')); }, expall: () => exportSheet(S.docs.slice(), 'تصدير أوراق'),
-  cam: async () => { const r = await openCamera('doc'); if (r) saveShots(r); },
+  cam: async () => { const r = await openCamera('doc'); if (r) scanSheet(r); },
   selhide: async () => { const ids = [...(view.sel || [])]; if (!ids.length) return toast('اختار ورقة الأول'); view.sel = null;
     if (view.id === 'f_trash') { if (!confirm('هتحذف ' + ids.length + ' ورقة نهائيًا ومش هينفع ترجعها. تأكيد؟')) { render(); return; } await purgeDocs(ids.map(i => S.docs.find(d => d.id === i)).filter(Boolean)); render(); toast('اتحذفت نهائيًا'); }
     else { if (!confirm('تنقل ' + ids.length + ' ورقة للمحذوفات؟ (تقدر ترجعها)')) { render(); return; } await trashDocs(ids); } },
