@@ -12,7 +12,8 @@ const BUILTIN = [
   { id: 'f_min', name: 'محاضر وجلسات', icon: '📝', builtin: true },
   { id: 'f_poa', name: 'توكيلات', icon: '📜', builtin: true },
   { id: 'f_jdg', name: 'أحكام', icon: '⚖️', builtin: true },
-  { id: 'f_oth', name: 'غير مصنف', icon: '📂', builtin: true }
+  { id: 'f_oth', name: 'غير مصنف', icon: '📂', builtin: true },
+  { id: 'f_trash', name: 'المحذوفات', icon: '🗑️', builtin: true, trash: true }
 ];
 
 /* ---------- utils ---------- */
@@ -152,6 +153,22 @@ function classify(text, cardMode) {
 }
 const folderName = id => (S.folders.find(f => f.id === id) || { name: 'غير مصنف' }).name;
 
+/* ---------- trash (delete with undo) ---------- */
+function undoBar(msg, fn) {
+  let b = document.getElementById('undobar'); if (b) b.remove();
+  b = document.createElement('div'); b.id = 'undobar'; b.style.cssText = 'position:fixed;left:8px;right:8px;bottom:70px;z-index:50;background:#0f172a;color:#fff;border-radius:12px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:14px';
+  b.innerHTML = '<span></span><button class="btn" style="background:#f59e0b;color:#000">↩️ تراجع</button>'; b.firstChild.textContent = msg;
+  b.querySelector('button').onclick = async () => { b.remove(); await fn(); };
+  document.body.appendChild(b); setTimeout(() => b.remove(), 12000);
+}
+async function trashDocs(ids) {
+  const ds = ids.map(i => S.docs.find(d => d.id === i)).filter(Boolean);
+  const prev = ds.map(d => ({ id: d.id, folder: d.folder, manual: !!d.manual, auto: !!d.auto }));
+  for (const d of ds) { d.folder = 'f_trash'; d.manual = true; d.auto = false; await saveRec('d', d); }
+  render(); undoBar('اتنقلت ' + ds.length + ' ورقة للمحذوفات', async () => { for (const p of prev) { const d = S.docs.find(x => x.id === p.id); if (d) { d.folder = p.folder; d.manual = p.manual; d.auto = p.auto; await saveRec('d', d); } } render(); toast('اترجعت'); });
+}
+async function purgeDocs(ds) { for (const d of ds) { for (const p of d.pages) await delBlob(p.bid); await delRec(d.id); } const ids = new Set(ds.map(d => d.id)); S.docs = S.docs.filter(x => !ids.has(x.id)); }
+
 /* ---------- client folders ---------- */
 const isClientF = f => !!f && !f.builtin && (f.client || f.icon === '👤');
 const clientFolders = () => S.folders.filter(isClientF);
@@ -180,6 +197,7 @@ function clientTarget(d, type) {
   return { folder: base, sugg: m && m.fid !== base ? m.fid : '' };
 }
 function applyClientTarget(d, type) {
+  if (d.folder === 'f_trash') { d.type = type; return d.folder; }
   d.type = type; const t = clientTarget(d, type); d.sugg = t.sugg;
   if (t.folder !== d.folder) { d.folder = t.folder; const cf = S.folders.find(x => x.id === t.folder); if (isClientF(cf)) d.client = d.client || cf.name; }
   d.auto = true; return t.folder;
@@ -418,7 +436,7 @@ function resortSheet() {
       for (let i = 0; i < 300 && OCR.busy; i++) { if (i % 3 === 0) q('#rsp').textContent = 'بستنى القراءة الجارية تخلص وبعدين أبدأ… (' + Math.round(i * .3) + ' ث)'; await new Promise(r => setTimeout(r, 300)); }
       if (OCR.busy) throw new Error('القراءة الجارية واقفة، جرب تاني بعد دقيقة');
       OCR.busy = true;
-      const ds = S.docs.filter(d => all || !d.manual); total = ds.length;
+      const ds = S.docs.filter(d => d.folder !== 'f_trash' && (all || !d.manual)); total = ds.length;
       if (!total) q('#rsp').textContent = 'مفيش أوراق تتفحص.';
       for (let i = 0; i < ds.length; i++) {
         const d = ds[i]; q('#rsp').textContent = 'جاري الترتيب ' + (i + 1) + ' من ' + total + (fail ? ' • تعذر ' + fail : '');
@@ -499,7 +517,7 @@ function render() {
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.v === (view.n === 'folder' ? 'home' : view.n)));
   $('#fab').style.display = ['home', 'folder'].includes(view.n) && !view.sel ? '' : 'none';
   const m = $('#main'); $('#ttl').textContent = 'مكتبي';
-  ({ home: vHome, folder: vFolder, search: vSearch, agenda: vAgenda, more: vMore }[view.n] || vHome)(m);
+  ({ home: vHome, all: vAll, folder: vFolder, search: vSearch, agenda: vAgenda, more: vMore }[view.n] || vHome)(m);
   ocrStatus();
 }
 function upcomingBanner() {
@@ -512,19 +530,27 @@ async function backupBanner() {
 }
 function vHome(m) {
   const cnt = id => S.docs.filter(d => d.folder === id).length;
-  const order = [...S.folders.filter(f => f.builtin), ...S.folders.filter(f => !f.builtin)];
+  const order = [...S.folders.filter(f => f.builtin && !f.trash), ...S.folders.filter(f => !f.builtin), ...S.folders.filter(f => f.trash)];
   m.innerHTML = `<div id="bb"></div>${upcomingBanner()}<div class="grid">${order.map(f => `<button class="card fold" data-a="folder" data-id="${f.id}"><span style="font-size:26px">${f.icon || '👤'}</span><b>${esc(f.name)}</b><small>${cnt(f.id)} ورقة</small></button>`).join('')}
   <button class="card fold" data-a="newfolder" style="background:#e1ecea"><span style="font-size:26px">➕</span><b>مجلد جديد</b><small>اسم عميل + أسماء بديلة</small></button></div>${suggDocs().length ? `<button class="btn block" data-a="sugg" style="background:#b45309">💡 ${suggDocs().length} ورقة مقترحة لعملاء، راجعها</button>` : ''}
-  <button class="btn sec block" data-a="bulk">🖼️ استيراد صور من المعرض (اختار كذا صورة)</button><button class="btn sec block" data-a="resort">🔄 إعادة ترتيب الأوراق المحفوظة</button><h3>آخر الأوراق</h3>${S.docs.length ? `<div class="grid">${S.docs.slice(0, 8).map(docCard).join('')}</div>` : '<p class="muted">لسه مفيش أوراق. اضغط 📷 لتصوير أول ورقة.</p>'}`;
+  <button class="btn sec block" data-a="bulk">🖼️ استيراد صور من المعرض (اختار كذا صورة)</button><button class="btn sec block" data-a="resort">🔄 إعادة ترتيب الأوراق المحفوظة</button><div class="row" style="margin-top:10px"><h3 style="margin:0;flex:1">آخر الأوراق</h3><button class="btn sec" data-a="allview" data-flt="">📋 كل الأوراق وتحديد</button></div>${S.docs.length ? `<div class="grid">${S.docs.slice(0, 8).map(docCard).join('')}</div>` : '<p class="muted">لسه مفيش أوراق. اضغط 📷 لتصوير أول ورقة.</p>'}`;
   backupBanner();
 }
 const docCard = d => `<button class="card doc" data-a="doc" data-id="${d.id}"><img src="${d.thumb}" alt=""><div>${esc(d.title)}${d.auto ? ' <span class="badge">تلقائي</span>' : ''}<small>${isClientF(S.folders.find(x => x.id === d.folder)) && d.type && d.type !== 'f_oth' ? '🏷️ ' + esc(folderName(d.type)) : esc(d.client || folderName(d.folder))}${d.caseNo ? ' • ' + esc(d.caseNo) : ''}</small></div></button>`;
+function vAll(m) {
+  const flt = view.flt || ''; const lim = view.lim || 120;
+  const all = S.docs.filter(d => d.folder !== 'f_trash' && (!flt || d.folder === flt));
+  const ds = all.slice(0, lim);
+  m.innerHTML = `<div class="row"><button class="btn sec" data-a="nav" data-v="home">← رجوع</button><h3 style="margin:0;flex:1">كل الأوراق (${all.length})</h3>${all.length && !view.sel ? '<button class="btn sec" data-a="selstart">☑️ تحديد</button>' : ''}</div>
+  <div class="row" style="margin:6px 0"><button class="btn ${flt ? 'sec' : ''}" data-a="allview" data-flt="">الكل</button><button class="btn ${flt === 'f_oth' ? '' : 'sec'}" data-a="allview" data-flt="f_oth">غير مصنف</button></div>
+  ${view.sel ? `<div class="muted" style="margin:6px 0">اضغط على الأوراق لتحديدها (${view.sel.size} محددة)</div>` : ''}${ds.length ? `<div class="grid">${ds.map(view.sel ? selCard : docCard).join('')}</div>` : '<p class="muted">مفيش أوراق.</p>'}${all.length > lim ? '<button class="btn sec block" data-a="allmore">عرض أكتر</button>' : ''}${view.sel ? `<div style="height:70px"></div><div style="position:fixed;left:0;right:0;bottom:62px;background:#fff;padding:8px;display:flex;gap:6px;z-index:9;box-shadow:0 -2px 8px #0003"><button class="btn" data-a="selmove" style="flex:2">📂 نقل (${view.sel.size})</button><button class="btn sec" data-a="selhide" style="color:#b91c1c">🗑️ حذف</button><button class="btn sec" data-a="selall">الكل</button><button class="btn sec" data-a="selcancel">إلغاء</button></div>` : ''}`;
+}
 function vFolder(m) {
   const f = S.folders.find(x => x.id === view.id); if (!f) { view = { n: 'home' }; return render(); }
   const ds = S.docs.filter(d => d.folder === f.id);
   m.innerHTML = `<div class="row"><button class="btn sec" data-a="nav" data-v="home">← رجوع</button><h3 style="margin:0;flex:1">${esc(f.name)}</h3><button class="btn" data-a="bulk" data-id="${f.id}" aria-label="إضافة صور من المعرض">➕ صور</button>${ds.length && !view.sel ? `<button class="btn sec" data-a="selstart" data-id="${f.id}">☑️ تحديد</button>` : ''}${ds.length ? `<button class="btn sec" data-a="expfolder" data-id="${f.id}" aria-label="تصدير">📤</button>` : ''}${f.builtin ? '' : `<button class="btn sec" data-a="renfolder" data-id="${f.id}">✏️</button>`}</div>
-  ${view.sel ? `<div class="muted" style="margin:6px 0">اضغط على الأوراق لتحديدها (${view.sel.size} محددة)</div>` : ''}${ds.length ? `<div class="grid">${ds.map(view.sel ? selCard : docCard).join('')}</div>` : '<p class="muted">المجلد فاضي.</p>'}${view.sel ? `<div style="height:70px"></div><div style="position:fixed;left:0;right:0;bottom:62px;background:#fff;padding:8px;display:flex;gap:6px;z-index:9;box-shadow:0 -2px 8px #0003"><button class="btn" data-a="selmove" style="flex:2">📂 نقل (${view.sel.size})</button><button class="btn sec" data-a="selall">الكل</button><button class="btn sec" data-a="selcancel">إلغاء</button></div>` : ''}
-  ${isClientF(f) ? `<button class="btn sec block" data-a="clientedit" data-id="${f.id}">✏️ تعديل الاسم والأسماء البديلة</button>` : ''}${f.builtin ? '' : `<button class="btn red block" data-a="delfolder" data-id="${f.id}">حذف المجلد (الأوراق بترجع "غير مصنف")</button>`}`;
+  ${view.sel ? `<div class="muted" style="margin:6px 0">اضغط على الأوراق لتحديدها (${view.sel.size} محددة)</div>` : ''}${ds.length ? `<div class="grid">${ds.map(view.sel ? selCard : docCard).join('')}</div>` : '<p class="muted">المجلد فاضي.</p>'}${view.sel ? `<div style="height:70px"></div><div style="position:fixed;left:0;right:0;bottom:62px;background:#fff;padding:8px;display:flex;gap:6px;z-index:9;box-shadow:0 -2px 8px #0003"><button class="btn" data-a="selmove" style="flex:2">📂 نقل (${view.sel.size})</button><button class="btn sec" data-a="selhide" style="color:#b91c1c">${view.id === 'f_trash' ? '🗑️ حذف نهائي' : '🗑️ حذف'}</button><button class="btn sec" data-a="selall">الكل</button><button class="btn sec" data-a="selcancel">إلغاء</button></div>` : ''}
+  ${f.trash && ds.length ? `<button class="btn block" data-a="restoreall">↩️ استرجاع الكل</button><button class="btn red block" data-a="emptytrash">🗑️ إفراغ المحذوفات نهائيًا</button>` : ''}${isClientF(f) ? `<button class="btn sec block" data-a="clientedit" data-id="${f.id}">✏️ تعديل الاسم والأسماء البديلة</button>` : ''}${f.builtin ? '' : `<button class="btn red block" data-a="delfolder" data-id="${f.id}">حذف المجلد (الأوراق بترجع "غير مصنف")</button>`}`;
 }
 
 /* search */
@@ -591,7 +617,7 @@ async function openDoc(id) {
   bx.querySelector('#e-mv').onclick = () => movePicker([d.id], () => closeSheet(bx));
   bx.querySelector('#e-exp').onclick = () => exportSheet([d], d.title);
   bx.querySelector('#e-re').onclick = async () => { d.ocrDone = false; d.ocrFail = 0; d.manual = false; await saveRec('d', d); closeSheet(bx); kickOCR(); toast('اتحطت في الدور'); render(); };
-  bx.querySelector('#e-del').onclick = async () => { if (!confirm('تحذف الورقة نهائيًا؟')) return; for (const p of d.pages) await delBlob(p.bid); await delRec(d.id); S.docs = S.docs.filter(x => x !== d); closeSheet(bx); render(); toast('اتحذفت'); };
+  bx.querySelector('#e-del').onclick = async () => { if (d.folder !== 'f_trash') { if (!confirm('تنقل الورقة للمحذوفات؟ (تقدر ترجعها)')) return; closeSheet(bx); await trashDocs([d.id]); return; } if (!confirm('تحذف الورقة نهائيًا؟')) return; for (const p of d.pages) await delBlob(p.bid); await delRec(d.id); S.docs = S.docs.filter(x => x !== d); closeSheet(bx); render(); toast('اتحذفت'); };
 }
 
 /* ---------- agenda ---------- */
@@ -761,8 +787,13 @@ function vMore(m) {
 const A = {
   nav: d => { view = { n: d.v }; render(); window.scrollTo(0, 0); },
   folder: d => { view = { n: 'folder', id: d.id }; render(); },
-  bulk: pickBulk, dups: dupSheet, selstart: d => { view.sel = new Set(); render(); }, seltog: d => { view.sel.has(d.id) ? view.sel.delete(d.id) : view.sel.add(d.id); const y = window.scrollY; render(); window.scrollTo(0, y); }, selall: () => { S.docs.filter(x => x.folder === view.id).forEach(x => view.sel.add(x.id)); render(); }, selcancel: () => { view.sel = null; render(); }, selmove: () => movePicker([...view.sel], () => { view.sel = null; }), resort: resortSheet, expfolder: d => { const f = S.folders.find(x => x.id === d.id); exportSheet(S.docs.filter(x => x.folder === d.id), 'تصدير: ' + (f ? f.name : '')); }, expall: () => exportSheet(S.docs.slice(), 'تصدير أوراق'),
+  bulk: pickBulk, dups: dupSheet, selstart: d => { view.sel = new Set(); render(); }, seltog: d => { view.sel.has(d.id) ? view.sel.delete(d.id) : view.sel.add(d.id); const y = window.scrollY; render(); window.scrollTo(0, y); }, selall: () => { (view.n === 'all' ? S.docs.filter(x => x.folder !== 'f_trash' && (!view.flt || x.folder === view.flt)).slice(0, view.lim || 120) : S.docs.filter(x => x.folder === view.id)).forEach(x => view.sel.add(x.id)); render(); }, allview: d => { view = { n: 'all', flt: d.flt || '', sel: view.sel || null, lim: 120 }; render(); }, allmore: () => { view.lim = (view.lim || 120) + 120; render(); }, selcancel: () => { view.sel = null; render(); }, selmove: () => movePicker([...view.sel], () => { view.sel = null; }), resort: resortSheet, expfolder: d => { const f = S.folders.find(x => x.id === d.id); exportSheet(S.docs.filter(x => x.folder === d.id), 'تصدير: ' + (f ? f.name : '')); }, expall: () => exportSheet(S.docs.slice(), 'تصدير أوراق'),
   cam: async () => { const r = await openCamera('doc'); if (r) saveShots(r); },
+  selhide: async () => { const ids = [...(view.sel || [])]; if (!ids.length) return toast('اختار ورقة الأول'); view.sel = null;
+    if (view.id === 'f_trash') { if (!confirm('هتحذف ' + ids.length + ' ورقة نهائيًا ومش هينفع ترجعها. تأكيد؟')) { render(); return; } await purgeDocs(ids.map(i => S.docs.find(d => d.id === i)).filter(Boolean)); render(); toast('اتحذفت نهائيًا'); }
+    else { if (!confirm('تنقل ' + ids.length + ' ورقة للمحذوفات؟ (تقدر ترجعها)')) { render(); return; } await trashDocs(ids); } },
+  restoreall: async () => { for (const d of S.docs.filter(x => x.folder === 'f_trash')) { d.folder = 'f_oth'; d.manual = false; d.auto = false; await saveRec('d', d); } render(); toast('اترجعت لـ غير مصنف'); },
+  emptytrash: async () => { const ds = S.docs.filter(x => x.folder === 'f_trash'); if (!ds.length) return; if (!confirm('هتحذف ' + ds.length + ' ورقة نهائيًا ومش هينفع ترجعها. تأكيد؟')) return; await purgeDocs(ds); render(); toast('اتفضّت المحذوفات'); },
   newfolder: () => clientSheet(), clientedit: d => clientSheet(d.id), sugg: suggSheet,
   renfolder: async d => { const f = S.folders.find(x => x.id === d.id); const n = prompt('الاسم الجديد', f.name); if (!n || !n.trim()) return; f.name = n.trim(); await saveRec('f', f); render(); },
   delfolder: async d => { if (!confirm('تحذف المجلد؟ الأوراق هترجع لـ "غير مصنف"')) return; for (const x of S.docs.filter(x => x.folder === d.id)) { x.folder = 'f_oth'; await saveRec('d', x); } S.folders = S.folders.filter(f => f.id !== d.id); await delRec(d.id); view = { n: 'home' }; render(); },
